@@ -154,13 +154,6 @@ class MovieBoxAr : MainAPI() {
         "rank:7317586330186645624" to "Superhero Series",
     )
 
-    // معرّف القسم داخل رد /home احتياطًا فقط إن فشل جلبه على حدة.
-    private val homeFallbackIds: Map<String, String> = mapOf(
-        "filter:1" to "2:70",
-        "filter:1006" to "2:81",
-        "filter:1:Romance" to "2:75",
-    )
-
     private fun JsonNode.textOrNull(field: String): String? =
         path(field).takeIf { !it.isMissingNode && !it.isNull }?.asText()?.takeIf { it.isNotBlank() }
 
@@ -184,31 +177,6 @@ class MovieBoxAr : MainAPI() {
                 this.posterUrl = poster
                 this.year = year
                 this.score = score?.let { Score.from10(it) }
-            }
-        }
-    }
-
-    // رد /home يبقى احتياطًا فقط (مشترك ومخزّن) إن فشل جلب قسم
-    // على حدة؛ ليس المصدر الأساسي بعد الآن.
-    private val homeMutex = Mutex()
-    @Volatile
-    private var homeCache: JsonNode? = null
-    @Volatile
-    private var homeCacheAt: Long = 0
-
-    private suspend fun homeData(): JsonNode {
-        homeCache?.let {
-            if (System.currentTimeMillis() - homeCacheAt < 10 * 60 * 1000) return it
-        }
-        return homeMutex.withLock {
-            val cached = homeCache
-            if (cached != null && System.currentTimeMillis() - homeCacheAt < 10 * 60 * 1000) {
-                cached
-            } else {
-                val fresh = api("/home?host=$host")
-                homeCache = fresh
-                homeCacheAt = System.currentTimeMillis()
-                fresh
             }
         }
     }
@@ -239,22 +207,6 @@ class MovieBoxAr : MainAPI() {
             .distinctBy { it.url }
     }
 
-    private suspend fun homeFallback(dataKey: String): List<SearchResponse> {
-        val homeId = homeFallbackIds[dataKey]
-            ?: dataKey.removePrefix("rank:").let { "1:$it" }
-        val (wantType, wantId) = homeId.split(":", limit = 2)
-            .let { it.getOrNull(0) to it.getOrNull(1) }
-        val matched = homeData().path("operatingList").firstOrNull {
-            it.path("itemDataType").asText() == wantType &&
-                it.path("itemDataId").asText() == wantId &&
-                it.path("subjects").size() > 0
-        }
-        return matched?.path("subjects")
-            ?.mapNotNull { subjectToSearchResponse(it) }
-            ?.distinctBy { it.url }
-            ?: emptyList()
-    }
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val key = request.data
         sectionCache[key]?.let { (at, items) ->
@@ -268,9 +220,11 @@ class MovieBoxAr : MainAPI() {
             if (cached != null && System.currentTimeMillis() - cached.first < 10 * 60 * 1000) {
                 cached.second
             } else {
+                // لا احتياط من /home: ردّه قد يكون متشابهًا بين
+                // الأقسام ببعض الشبكات، فالقسم الفاشل يبقى فارغًا
+                // ويخفيه التطبيق بدل عرض محتوى قسم آخر مضللًا.
                 val fresh = runCatching { fetchSection(key) }.getOrNull()
                     ?.takeIf { it.isNotEmpty() }
-                    ?: runCatching { homeFallback(key) }.getOrNull()
                     ?: emptyList()
                 if (fresh.isNotEmpty()) {
                     sectionCache[key] = System.currentTimeMillis() to fresh
