@@ -25,6 +25,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -74,6 +76,17 @@ class MovieBoxAr : MainAPI() {
         }
     }
 
+    // نفس X-Client-Token الذي يرسله مشغّل الموقع قبل حصوله على
+    // توكن: "<unix>,<md5(unix معكوسًا)>". بدونه قد ترد الواجهة
+    // «invalid token» أو محتوى عامًا مكررًا لبعض الشبكات/المناطق.
+    private fun clientToken(): String {
+        val unix = (System.currentTimeMillis() / 1000).toString()
+        val digest = MessageDigest.getInstance("MD5")
+            .digest(unix.reversed().toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "$unix,$hex"
+    }
+
     /** طلب واحد للواجهة مع تجديد التوكن عند الحاجة. يعيد عقدة data. */
     private suspend fun api(
         path: String,
@@ -81,11 +94,13 @@ class MovieBoxAr : MainAPI() {
         extraHeaders: Map<String, String> = emptyMap(),
         retry: Boolean = true,
     ): JsonNode {
-        if (bearerToken == null && !path.startsWith("/home")) {
-            runCatching { api("/home?host=$host", retry = false) }
-        }
         val headers = baseHeaders()
-        bearerToken?.let { headers["Authorization"] = "Bearer $it" }
+        val token = bearerToken
+        if (token != null) {
+            headers["Authorization"] = "Bearer $token"
+        } else {
+            headers["X-Client-Token"] = clientToken()
+        }
         headers.putAll(extraHeaders)
         val url = "$apiBase$path"
         // مهلة طويلة وإعادة محاولة واحدة: رد الرئيسية كبير (~1.2MB)
@@ -113,49 +128,37 @@ class MovieBoxAr : MainAPI() {
         return root.path("data")
     }
 
-    // أقسام الصفحة الرئيسية الحقيقية من الموقع، بأسماء عربية.
-    // المفتاح هو معرّف القسم الثابت من الواجهة (itemDataType:itemDataId)
-    // لا عنوانه: العناوين تتغير مع اللغة/المنطقة (مثلًا قسم
-    // 1:2529702013798074864 عنوانه «إصدارات جديدة» بالعربية و
-    // «New Releases 2026» بالإنجليزية)، وبعض العناوين مكررة لأقسام
-    // مختلفة (Popular Series وPopular Movie وK-Drama...)، فالمطابقة
-    // بالعنوان كانت تخفق أو تلتقط القسم الغلط وتتشابه الأقسام.
+    // أقسام الصفحة الرئيسية بأسمائها الإنجليزية كما بالموقع
+    // (بطلب المستخدم)، وكل قسم يُجلب على حدة من نقطة نهايته
+    // الخاصة بدل تقطيع رد /home الكبير: رد الرئيسية قد يرجع
+    // محتوى متشابهًا لأغلب الأقسام ببعض المناطق/الشبكات، بينما
+    // ranking-list/content بمعرّف القسم وsubject/filter بالقناة/
+    // النوع يعطيان أعمال القسم الفعلية المختلفة (تداخل مقاس حيًا
+    // ~0.5% بمتوسطه). كل طلب صغير (~35KB) فلا ترجع مهلة الاتصال.
+    // مفتاح البيانات: rank:<id> أو filter:<channelId>[:<genre>].
     override val mainPage = mainPageOf(
-        "1:2529702013798074864" to "إصدارات جديدة",
-        "1:8109661952110199232" to "الرائج الآن",
-        "1:1232643093049001320" to "مسلسلات مشهورة",
-        "2:70" to "أفلام مشهورة",
-        "1:997144265920760504" to "أفلام هوليوود",
-        "1:7269188813871016696" to "أفلام أكشن",
-        "1:8614980535946986176" to "أفلام رعب",
-        "1:4380734070238626200" to "دراما كورية",
-        "1:173752404280836544" to "دراما صينية",
-        "2:81" to "أنمي",
-        "1:8785384881686725944" to "كوميديا",
-        "1:6978603205429526968" to "أكشن وإثارة",
-        "2:75" to "أفلام رومانسية",
-        "1:7219449993227633120" to "فانتازيا ملحمية",
-        "1:7317586330186645624" to "مسلسلات أبطال خارقين",
+        "rank:2529702013798074864" to "New Releases",
+        "rank:8109661952110199232" to "Hot Returnings",
+        "rank:1232643093049001320" to "Popular Series",
+        "filter:1" to "Popular Movie",
+        "rank:997144265920760504" to "Hollywood Movies",
+        "rank:7269188813871016696" to "Action Movies",
+        "rank:8614980535946986176" to "Horror Movies",
+        "rank:4380734070238626200" to "K-Drama",
+        "rank:173752404280836544" to "C-Drama",
+        "filter:1006" to "Anime",
+        "rank:8785384881686725944" to "Comedy",
+        "rank:6978603205429526968" to "Action & Thriller",
+        "filter:1:Romance" to "Romantic Movie",
+        "rank:7219449993227633120" to "Epic Fantasy",
+        "rank:7317586330186645624" to "Superhero Series",
     )
 
-    // عناوين بديلة معروفة لكل قسم (عربي/إنجليزي) احتياطًا إن تغيّر
-    // معرّف قسم من جهة الموقع؛ تُستخدم فقط عند غياب المعرّف.
-    private val sectionTitleAliases: Map<String, List<String>> = mapOf(
-        "1:2529702013798074864" to listOf("إصدارات جديدة", "New Releases 2026"),
-        "1:8109661952110199232" to listOf("العودة الرائجة", "Hot Returnings 2026"),
-        "1:1232643093049001320" to listOf("Popular Series"),
-        "2:70" to listOf("Popular Movie"),
-        "1:997144265920760504" to listOf("أفلام هوليوود"),
-        "1:7269188813871016696" to listOf("أفلام أكشن شيقة", "Action Movies"),
-        "1:8614980535946986176" to listOf("أفلام رعب", "Horror Movies"),
-        "1:4380734070238626200" to listOf("دراما كورية"),
-        "1:173752404280836544" to listOf("الدراما الصينية الأكثر مشاهدة"),
-        "2:81" to listOf("Anime"),
-        "1:8785384881686725944" to listOf("Comedy"),
-        "1:6978603205429526968" to listOf("Action&Thriller"),
-        "2:75" to listOf("Romantic Movie"),
-        "1:7219449993227633120" to listOf("Epic Fantasy"),
-        "1:7317586330186645624" to listOf("Superhero Series"),
+    // معرّف القسم داخل رد /home احتياطًا فقط إن فشل جلبه على حدة.
+    private val homeFallbackIds: Map<String, String> = mapOf(
+        "filter:1" to "2:70",
+        "filter:1006" to "2:81",
+        "filter:1:Romance" to "2:75",
     )
 
     private fun JsonNode.textOrNull(field: String): String? =
@@ -185,8 +188,8 @@ class MovieBoxAr : MainAPI() {
         }
     }
 
-    // رد الرئيسية واحد كبير يخدم كل الأقسام؛ يُجلب مرة واحدة ويُشارك،
-    // بدل 15 طلبًا متزامنًا بنفس الرد كان يخنق التحميل الأول وينتهي بمهلة.
+    // رد /home يبقى احتياطًا فقط (مشترك ومخزّن) إن فشل جلب قسم
+    // على حدة؛ ليس المصدر الأساسي بعد الآن.
     private val homeMutex = Mutex()
     @Volatile
     private var homeCache: JsonNode? = null
@@ -210,26 +213,71 @@ class MovieBoxAr : MainAPI() {
         }
     }
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val data = homeData()
-        val sections = data.path("operatingList")
-            .filter { it.path("subjects").size() > 0 }
-        // مطابقة بمعرّف القسم الثابت أولًا، ثم بعناوينه المعروفة.
-        // لا بديل بأول قسم عند الفشل: ذلك كان يكرر نفس المحتوى
-        // تحت أسماء أقسام مختلفة فتبدو الأقسام متشابهة. القسم
-        // الغائب يرجع فارغًا فيخفيه التطبيق بدل تكرار غيره.
-        val (wantType, wantId) = request.data.split(":", limit = 2)
-            .let { it.getOrNull(0) to it.getOrNull(1) }
-        val matched = sections.firstOrNull {
-            it.path("itemDataType").asText() == wantType &&
-                it.path("itemDataId").asText() == wantId
-        } ?: sectionTitleAliases[request.data]?.let { aliases ->
-            sections.firstOrNull { it.textOrNull("title") in aliases }
+    // كاش لكل قسم على حدة (10 دقائق) وقفل لكل قسم، حتى لا تتكرر
+    // الطلبات عند إعادة فتح الرئيسية ولا تتعطل الأقسام ببعضها.
+    private val sectionCache = ConcurrentHashMap<String, Pair<Long, List<SearchResponse>>>()
+    private val sectionMutexes = ConcurrentHashMap<String, Mutex>()
+
+    private suspend fun fetchSection(dataKey: String): List<SearchResponse> {
+        val parts = dataKey.split(":")
+        val items: List<JsonNode> = when (parts.getOrNull(0)) {
+            "rank" -> api(
+                "/ranking-list/content?id=${parts.getOrNull(1)}&page=1&perPage=20"
+            ).path("subjectList").toList()
+            "filter" -> {
+                val payload = mutableMapOf<String, Any>(
+                    "channelId" to (parts.getOrNull(1)?.toIntOrNull() ?: 1),
+                    "page" to 1,
+                    "perPage" to 20,
+                )
+                parts.getOrNull(2)?.let { payload["genre"] = it }
+                api("/subject/filter", payload).path("items").toList()
+            }
+            else -> emptyList()
         }
-        val items = matched?.path("subjects")
+        return items.mapNotNull { subjectToSearchResponse(it) }
+            .distinctBy { it.url }
+    }
+
+    private suspend fun homeFallback(dataKey: String): List<SearchResponse> {
+        val homeId = homeFallbackIds[dataKey]
+            ?: dataKey.removePrefix("rank:").let { "1:$it" }
+        val (wantType, wantId) = homeId.split(":", limit = 2)
+            .let { it.getOrNull(0) to it.getOrNull(1) }
+        val matched = homeData().path("operatingList").firstOrNull {
+            it.path("itemDataType").asText() == wantType &&
+                it.path("itemDataId").asText() == wantId &&
+                it.path("subjects").size() > 0
+        }
+        return matched?.path("subjects")
             ?.mapNotNull { subjectToSearchResponse(it) }
             ?.distinctBy { it.url }
             ?: emptyList()
+    }
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val key = request.data
+        sectionCache[key]?.let { (at, items) ->
+            if (System.currentTimeMillis() - at < 10 * 60 * 1000) {
+                return newHomePageResponse(request, items, hasNext = false)
+            }
+        }
+        val mutex = sectionMutexes.getOrPut(key) { Mutex() }
+        val items = mutex.withLock {
+            val cached = sectionCache[key]
+            if (cached != null && System.currentTimeMillis() - cached.first < 10 * 60 * 1000) {
+                cached.second
+            } else {
+                val fresh = runCatching { fetchSection(key) }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: runCatching { homeFallback(key) }.getOrNull()
+                    ?: emptyList()
+                if (fresh.isNotEmpty()) {
+                    sectionCache[key] = System.currentTimeMillis() to fresh
+                }
+                fresh
+            }
+        }
         return newHomePageResponse(request, items, hasNext = false)
     }
 
