@@ -114,23 +114,48 @@ class MovieBoxAr : MainAPI() {
     }
 
     // أقسام الصفحة الرئيسية الحقيقية من الموقع، بأسماء عربية.
-    // المفتاح هو عنوان القسم كما يرجع من الموقع.
+    // المفتاح هو معرّف القسم الثابت من الواجهة (itemDataType:itemDataId)
+    // لا عنوانه: العناوين تتغير مع اللغة/المنطقة (مثلًا قسم
+    // 1:2529702013798074864 عنوانه «إصدارات جديدة» بالعربية و
+    // «New Releases 2026» بالإنجليزية)، وبعض العناوين مكررة لأقسام
+    // مختلفة (Popular Series وPopular Movie وK-Drama...)، فالمطابقة
+    // بالعنوان كانت تخفق أو تلتقط القسم الغلط وتتشابه الأقسام.
     override val mainPage = mainPageOf(
-        "إصدارات جديدة" to "إصدارات جديدة",
-        "العودة الرائجة" to "الرائج الآن",
-        "Popular Series" to "مسلسلات مشهورة",
-        "Popular Movie" to "أفلام مشهورة",
-        "أفلام هوليوود" to "أفلام هوليوود",
-        "أفلام أكشن شيقة" to "أفلام أكشن",
-        "أفلام رعب" to "أفلام رعب",
-        "دراما كورية" to "دراما كورية",
-        "الدراما الصينية الأكثر مشاهدة" to "دراما صينية",
-        "Anime" to "أنمي",
-        "Comedy" to "كوميديا",
-        "Action&Thriller" to "أكشن وإثارة",
-        "Romantic Movie" to "أفلام رومانسية",
-        "Epic Fantasy" to "فانتازيا ملحمية",
-        "Superhero Series" to "مسلسلات أبطال خارقين",
+        "1:2529702013798074864" to "إصدارات جديدة",
+        "1:8109661952110199232" to "الرائج الآن",
+        "1:1232643093049001320" to "مسلسلات مشهورة",
+        "2:70" to "أفلام مشهورة",
+        "1:997144265920760504" to "أفلام هوليوود",
+        "1:7269188813871016696" to "أفلام أكشن",
+        "1:8614980535946986176" to "أفلام رعب",
+        "1:4380734070238626200" to "دراما كورية",
+        "1:173752404280836544" to "دراما صينية",
+        "2:81" to "أنمي",
+        "1:8785384881686725944" to "كوميديا",
+        "1:6978603205429526968" to "أكشن وإثارة",
+        "2:75" to "أفلام رومانسية",
+        "1:7219449993227633120" to "فانتازيا ملحمية",
+        "1:7317586330186645624" to "مسلسلات أبطال خارقين",
+    )
+
+    // عناوين بديلة معروفة لكل قسم (عربي/إنجليزي) احتياطًا إن تغيّر
+    // معرّف قسم من جهة الموقع؛ تُستخدم فقط عند غياب المعرّف.
+    private val sectionTitleAliases: Map<String, List<String>> = mapOf(
+        "1:2529702013798074864" to listOf("إصدارات جديدة", "New Releases 2026"),
+        "1:8109661952110199232" to listOf("العودة الرائجة", "Hot Returnings 2026"),
+        "1:1232643093049001320" to listOf("Popular Series"),
+        "2:70" to listOf("Popular Movie"),
+        "1:997144265920760504" to listOf("أفلام هوليوود"),
+        "1:7269188813871016696" to listOf("أفلام أكشن شيقة", "Action Movies"),
+        "1:8614980535946986176" to listOf("أفلام رعب", "Horror Movies"),
+        "1:4380734070238626200" to listOf("دراما كورية"),
+        "1:173752404280836544" to listOf("الدراما الصينية الأكثر مشاهدة"),
+        "2:81" to listOf("Anime"),
+        "1:8785384881686725944" to listOf("Comedy"),
+        "1:6978603205429526968" to listOf("Action&Thriller"),
+        "2:75" to listOf("Romantic Movie"),
+        "1:7219449993227633120" to listOf("Epic Fantasy"),
+        "1:7317586330186645624" to listOf("Superhero Series"),
     )
 
     private fun JsonNode.textOrNull(field: String): String? =
@@ -188,9 +213,19 @@ class MovieBoxAr : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val data = homeData()
         val sections = data.path("operatingList")
+            .filter { it.path("subjects").size() > 0 }
+        // مطابقة بمعرّف القسم الثابت أولًا، ثم بعناوينه المعروفة.
+        // لا بديل بأول قسم عند الفشل: ذلك كان يكرر نفس المحتوى
+        // تحت أسماء أقسام مختلفة فتبدو الأقسام متشابهة. القسم
+        // الغائب يرجع فارغًا فيخفيه التطبيق بدل تكرار غيره.
+        val (wantType, wantId) = request.data.split(":", limit = 2)
+            .let { it.getOrNull(0) to it.getOrNull(1) }
         val matched = sections.firstOrNull {
-            it.textOrNull("title") == request.data && it.path("subjects").size() > 0
-        } ?: sections.firstOrNull { it.path("subjects").size() > 0 }
+            it.path("itemDataType").asText() == wantType &&
+                it.path("itemDataId").asText() == wantId
+        } ?: sectionTitleAliases[request.data]?.let { aliases ->
+            sections.firstOrNull { it.textOrNull("title") in aliases }
+        }
         val items = matched?.path("subjects")
             ?.mapNotNull { subjectToSearchResponse(it) }
             ?.distinctBy { it.url }
@@ -365,18 +400,36 @@ class MovieBoxAr : MainAPI() {
             found = true
         }
 
-        // ترجمات إن وفّرها الموقع لهذه الحلقة
+        // ترجمات إن وفّرها الموقع لهذه الحلقة.
+        // العربية أولًا دائمًا وباسم «العربية» الصريح: الموقع يسميها
+        // «اَلْعَرَبِيَّةُ» بالتشكيل، والتسمية الصريحة تجعل التطبيق
+        // يتعرف عليها كعربية (ar) في الاختيار التلقائي وقائمة
+        // الترجمات. بقية اللغات تبقى كلها بترتيب الموقع بعدها.
         val streamId = firstStreamId
         if (streamId != null) {
             runCatching {
                 val captions = api(
                     "/subject/caption?format=$firstFormat&id=$streamId" +
                         "&subjectId=$subjectId&detailPath=${URLEncoder.encode(detailPath, "UTF-8")}&host=$host"
-                ).path("captions")
-                for (caption in captions) {
+                ).path("captions").toList()
+                fun isArabic(caption: JsonNode): Boolean {
+                    if (caption.textOrNull("lan")?.lowercase() == "ar") return true
+                    val name = caption.textOrNull("lanName") ?: return false
+                    // إزالة التشكيل العربي قبل المقارنة
+                    val stripped = name.replace(Regex("[\\u064B-\\u0652]"), "")
+                    return stripped.contains("العربية") ||
+                        name.equals("Arabic", ignoreCase = true)
+                }
+                val ordered = captions.filter { isArabic(it) } +
+                    captions.filterNot { isArabic(it) }
+                for (caption in ordered) {
                     val captionUrl = caption.textOrNull("url") ?: continue
-                    val langName = caption.textOrNull("lanName")
-                        ?: caption.textOrNull("lan") ?: continue
+                    val langName = if (isArabic(caption)) {
+                        "العربية"
+                    } else {
+                        caption.textOrNull("lanName")
+                            ?: caption.textOrNull("lan") ?: continue
+                    }
                     subtitleCallback(newSubtitleFile(langName, captionUrl))
                 }
             }
