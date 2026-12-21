@@ -25,6 +25,8 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * MovieBox (movieboxwatch.com) بالعربية.
@@ -86,10 +88,20 @@ class MovieBoxAr : MainAPI() {
         bearerToken?.let { headers["Authorization"] = "Bearer $it" }
         headers.putAll(extraHeaders)
         val url = "$apiBase$path"
-        val response = if (payload == null) {
-            app.get(url, headers = headers, cacheTime = 0)
-        } else {
-            app.post(url, headers = headers, json = payload, cacheTime = 0)
+        // مهلة طويلة وإعادة محاولة واحدة: رد الرئيسية كبير (~1.2MB)
+        // والشبكات البطيئة كانت تقطع الطلب قبل اكتماله.
+        val response = try {
+            if (payload == null) {
+                app.get(url, headers = headers, cacheTime = 0, timeout = 60)
+            } else {
+                app.post(url, headers = headers, json = payload, cacheTime = 0, timeout = 60)
+            }
+        } catch (e: Exception) {
+            if (payload == null) {
+                app.get(url, headers = headers, cacheTime = 0, timeout = 60)
+            } else {
+                app.post(url, headers = headers, json = payload, cacheTime = 0, timeout = 60)
+            }
         }
         captureToken(response.headers.toMultimap())
         val root = mapper.readTree(response.text)
@@ -148,8 +160,33 @@ class MovieBoxAr : MainAPI() {
         }
     }
 
+    // رد الرئيسية واحد كبير يخدم كل الأقسام؛ يُجلب مرة واحدة ويُشارك،
+    // بدل 15 طلبًا متزامنًا بنفس الرد كان يخنق التحميل الأول وينتهي بمهلة.
+    private val homeMutex = Mutex()
+    @Volatile
+    private var homeCache: JsonNode? = null
+    @Volatile
+    private var homeCacheAt: Long = 0
+
+    private suspend fun homeData(): JsonNode {
+        homeCache?.let {
+            if (System.currentTimeMillis() - homeCacheAt < 10 * 60 * 1000) return it
+        }
+        return homeMutex.withLock {
+            val cached = homeCache
+            if (cached != null && System.currentTimeMillis() - homeCacheAt < 10 * 60 * 1000) {
+                cached
+            } else {
+                val fresh = api("/home?host=$host")
+                homeCache = fresh
+                homeCacheAt = System.currentTimeMillis()
+                fresh
+            }
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val data = api("/home?host=$host")
+        val data = homeData()
         val sections = data.path("operatingList")
         val matched = sections.firstOrNull {
             it.textOrNull("title") == request.data && it.path("subjects").size() > 0
